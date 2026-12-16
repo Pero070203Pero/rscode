@@ -2123,6 +2123,11 @@ mod tests {
         let python = lines("def f():\n    x\n\ny\n");
         assert_eq!(indent_guides(&python, 4, 4, false), [0, 1, 1, 0, 0]);
         assert_eq!(indent_guides(&python, 4, 4, true), [0, 1, 0, 0, 0]);
+        for off_side in [false, true] {
+            assert_eq!(indent_guides(&lines("a\n\n\tb"), 4, 4, off_side), [0, 1, 1]);
+            assert_eq!(indent_guides(&lines("  a\n\n\t\tb"), 4, 4, off_side), [1, 1, 2]);
+            assert_eq!(indent_guides(&lines("    a\n\n\t\tb"), 4, 4, off_side), [1, 2, 2]);
+        }
     }
 
     #[test]
