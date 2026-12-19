@@ -53,6 +53,7 @@ struct TextBackup {
     content: String,
     version: u32,
     orphaned: bool,
+    resolved_stat: Option<(SystemTime, u64)>,
 }
 
 struct TextBackupWrite {
@@ -63,7 +64,7 @@ struct TextBackupWrite {
 
 impl TextBackup {
     fn write(&self, path: &Path) -> bool {
-        let meta = if self.resource.scheme == "file" { file_meta(path, self.orphaned) } else { None };
+        let meta = if self.resource.scheme == "file" { file_meta(path, self.orphaned, self.resolved_stat) } else { None };
         match backups::write(&self.home, &self.resource, "", meta.as_ref(), self.content.as_bytes()) {
             Ok(()) => true,
             Err(error) => {
@@ -221,6 +222,11 @@ impl Workbench {
                 }
             }
             self.update_model(&scheme, &model_path, &String::from_utf8_lossy(&backup.content), false, cx);
+            // `resolveFromBackup`: the model keeps the stat its backup was taken from, not today's file, so a save over a
+            // file changed on disk since then fails with `FILE_MODIFIED_SINCE`.
+            if let Some(stat) = backup.meta.as_ref().and_then(meta_stat) {
+                self.text_files.stats.insert((scheme.clone(), model_path.clone()), stat);
+            }
             if scheme == "file" && backup.meta.as_ref().is_some_and(|meta| meta["orphaned"] == true) {
                 self.text_files.orphaned.insert(model_path.clone());
             }
@@ -359,7 +365,7 @@ impl Workbench {
         backups
     }
 
-    fn text_backup_snapshot(&self, model: &OpenEditor, home: &Path) -> TextBackup {
+    fn text_backup_snapshot(&self, key: &TextKey, model: &OpenEditor, home: &Path) -> TextBackup {
         let document = model.document();
         TextBackup {
             home: home.to_owned(),
@@ -367,6 +373,8 @@ impl Workbench {
             content: document.lines.join(document.eol),
             version: model.alternative_version_id(),
             orphaned: self.text_files.orphaned.contains(&document.path),
+            // `lastResolvedFileStat`: capture it with the text so the writer cannot pick up a newer stat.
+            resolved_stat: self.text_files.stats.get(key).copied(),
         }
     }
 
@@ -374,7 +382,7 @@ impl Workbench {
         let (_, running) = self.lifecycle.backups.pending.remove(key)?;
         let home = self.lifecycle.backups.home.as_deref()?;
         let model = self.editors.model(&key.0, &key.1).filter(|model| model.is_dirty())?;
-        let snapshot = self.text_backup_snapshot(model, home);
+        let snapshot = self.text_backup_snapshot(key, model, home);
         let (done, operation) = oneshot::channel();
         let write = TextBackupWrite { model: Rc::downgrade(&model.model), discard: false, operation: operation.shared() };
         running.detach();
@@ -441,7 +449,7 @@ impl Workbench {
         for model in self.editors.all_editors().filter(|model| tracked(model) && model.is_dirty()) {
             let key = (model.document().scheme.clone(), model.document().path.clone());
             if self.lifecycle.backups.backed_up.get(&key) != Some(&model.alternative_version_id()) {
-                let snapshot = self.text_backup_snapshot(model, home);
+                let snapshot = self.text_backup_snapshot(&key, model, home);
                 if snapshot.write(&key.1) {
                     self.lifecycle.backups.backed_up.insert(key, snapshot.version);
                 } else {
@@ -532,11 +540,22 @@ fn model_uri(model: &OpenEditor) -> Uri {
 }
 
 /// textFileEditorModel.ts `backup` meta: the file's `mtime`, `ctime`, `size`, `etag` and whether it is orphaned.
-pub(super) fn file_meta(path: &Path, orphaned: bool) -> Option<Value> {
-    let metadata = std::fs::metadata(path).ok()?;
-    let millis = |time: std::io::Result<SystemTime>| time.ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_millis() as u64);
-    let (mtime, ctime, size) = (millis(metadata.modified()), millis(metadata.created()), metadata.len());
+/// `resolved` is the model's last resolved stat (`lastResolvedFileStat`); without one, the file's stat today.
+pub(super) fn file_meta(path: &Path, orphaned: bool, resolved: Option<(SystemTime, u64)>) -> Option<Value> {
+    let metadata = std::fs::metadata(path).ok();
+    let (modified, size) = resolved.or_else(|| {
+        let metadata = metadata.as_ref()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    })?;
+    let millis = |time: SystemTime| time.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+    let mtime = millis(modified);
+    let ctime = metadata.and_then(|metadata| metadata.created().ok()).map_or(0, millis);
     Some(json!({ "mtime": mtime, "ctime": ctime, "size": size, "etag": etag(mtime, size), "orphaned": orphaned }))
+}
+
+/// The `(mtime, size)` a backup's meta recorded, as the stat a model keeps.
+fn meta_stat(meta: &Value) -> Option<(SystemTime, u64)> {
+    Some((UNIX_EPOCH.checked_add(Duration::from_millis(meta["mtime"].as_u64()?))?, meta["size"].as_u64()?))
 }
 
 /// files.ts `etag`: `mtime.toString(29) + size.toString(31)`.
