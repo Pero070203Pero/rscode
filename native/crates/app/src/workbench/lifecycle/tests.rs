@@ -100,7 +100,7 @@ fn quitting_the_only_window_saves_it_as_the_last_active_window(cx: &mut TestAppC
 #[gpui::test]
 fn closing_the_last_window_saves_it_before_quitting_from_the_dock(cx: &mut TestAppContext) {
     let (workbench, cx, dir) = open(cx, r#"{ "files.hotExit": "off", "window.restoreWindows": "one" }"#);
-    register_app_state(&dir, cx);
+    use_app_state(&dir, cx);
     let old = WindowState { folder: Some(Uri::file(&dir.join(".vscode").to_string_lossy())), ..Default::default() };
     windows_state::save(&dir, Some(&old), &[], None);
 
@@ -121,7 +121,7 @@ fn closing_the_last_window_saves_it_before_quitting_from_the_dock(cx: &mut TestA
 #[gpui::test]
 fn native_quit_saves_the_last_open_window(cx: &mut TestAppContext) {
     let (_, window, dir) = open(cx, r#"{ "window.restoreWindows": "one" }"#);
-    register_app_state(&dir, window);
+    use_app_state(&dir, window);
     window.update(|_, cx| watch_macos_quit(cx));
 
     cx.quit();
@@ -169,17 +169,35 @@ fn reloading_reads_the_workspace_file_its_shutdown_saved(cx: &mut TestAppContext
 /// Quits the app from the window `open` made, its user data the window's folder; that folder.
 fn quit_the_only_window((workbench, cx, dir): (gpui::Entity<Workbench>, &mut VisualTestContext, PathBuf)) -> PathBuf {
     workbench.update(cx, |workbench, _| workbench.skip_dialogs = true);
-    register_app_state(&dir, cx);
+    use_app_state(&dir, cx);
     workbench.update_in(cx, |_, window, cx| cx.spawn_in(window, async move |_, cx| _ = quit_all_windows(cx).await).detach());
     cx.run_until_parked();
     dir
 }
 
-fn register_app_state(dir: &Path, cx: &mut VisualTestContext) {
+/// The app state the windows state saving reads, with `dir` as the user data folder.
+fn use_app_state(dir: &Path, cx: &mut VisualTestContext) {
     std::fs::create_dir_all(dir.join("User/globalStorage")).unwrap();
     let shared_storage = Arc::new(Mutex::new(storage::Storage::in_memory()));
     let app_state = crate::AppState { args: Vec::new(), runtime: exthost::Runtime::Bun, user_data: dir.to_path_buf(), app_root: dir.to_path_buf(), builtins: Vec::new(), user_extensions_folder: dir.join("extensions"), shared_storage };
     cx.update(|_, cx| cx.set_global(app_state));
+}
+
+/// rscode#453: on Windows and Linux closing the last window quits the app, so the window's state is saved on that
+/// path too (lifecycle.rs `close_window`) and the next start reopens its folder, as windowsMainService.ts
+/// `getWindowsToOpen` does with `window.restoreWindows` `all`.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn closing_the_last_window_saves_it_as_the_last_active_window(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = open(cx, r#"{ "files.hotExit": "off" }"#);
+    workbench.update(cx, |workbench, _| workbench.skip_dialogs = true);
+    use_app_state(&dir, cx);
+    workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("workbench.action.closeWindow", vec![], window, cx));
+    cx.run_until_parked();
+    let (last_active, opened) = windows_state::load(&dir);
+    assert_eq!(last_active.unwrap().folder, Some(Uri::file(&dir.to_string_lossy())), "the closed window is the last active one");
+    assert!(opened.is_empty(), "one window is stored as the last active one only");
+    // What `restore-windows` then makes of that state is windows_state.rs's own test (`to_restore`).
 }
 
 /// Leaves dirty `a.txt` in its group and opens `b.txt` in a new active group.
