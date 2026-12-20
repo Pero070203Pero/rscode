@@ -1195,7 +1195,7 @@ impl OpenEditor {
             (decoration.start, decoration.end) = (clamp(decoration.start), clamp(decoration.end));
         }
         self.injected_text.sort_by_key(|injection| injection.position);
-        super::decoration_types::place_decoration_content(&self.text_decorations, &mut self.injected_text);
+        super::decoration_types::place_decoration_content(&self.text_decorations, lines, &mut self.injected_text);
         self.word_wrap.lines_changed_elsewhere(lines, &self.injected_text);
         drop(model);
         self.seen_version = version;
@@ -1262,15 +1262,14 @@ impl OpenEditor {
         self.track_markers(start, end, text);
         self.track_view_zones(start, end, text);
         self.track_injected_text(start, end, text);
-        self.track_text_decorations(start, end, end_of(start, text));
         for action in &mut self.auto_closed {
             action.track(start, end, end_of(start, text));
         }
         if let Some(session) = self.snippet_session.as_mut() {
             session.track(start, end, text);
         }
-        let mut model = self.model.borrow_mut();
-        let model = &mut *model;
+        let mut model_guard = self.model.borrow_mut();
+        let model = &mut *model_guard;
         let lines = &mut model.document.lines;
         let prefix: String = lines[start.line].chars().take(start.column).collect();
         let suffix: String = lines[end.line].chars().skip(end.column).collect();
@@ -1278,7 +1277,10 @@ impl OpenEditor {
         let joined = prefix + text + &suffix;
         model.utf16_offsets.replace(start.line..end.line + 1, joined.split('\n'));
         lines.splice(start.line..=end.line, joined.split('\n').map(String::from));
-        self.word_wrap.lines_replaced(lines, start.line, end.line, text.split('\n').count(), &self.injected_text);
+        drop(model_guard);
+        self.track_text_decorations(start, end, end_of(start, text));
+        let mut model = self.model.borrow_mut();
+        self.word_wrap.lines_replaced(&model.document.lines, start.line, end.line, text.split('\n').count(), &self.injected_text);
         let document = &mut model.document;
         document.tokens.accept_edit(&document.lines, start.line, start_byte, &removed, text);
         model.semantic_tokens.accept_edit(&change);

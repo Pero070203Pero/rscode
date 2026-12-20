@@ -905,6 +905,12 @@ impl TextModel {
         self.host_reference = Some(opened);
         self.host_reference_length = self.document.lines.iter().map(String::len).sum::<usize>() + self.document.lines.len().saturating_sub(1) * self.document.eol.len();
     }
+
+    /// The replaces made since `version`, as (start, end, new end), or `None` when the log no longer reaches back.
+    pub(crate) fn edits_since(&self, version: u32) -> Option<impl Iterator<Item = (Position, Position, Position)> + '_> {
+        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first <= version);
+        logged.then(|| self.edits.iter().filter(move |(edit_version, ..)| *edit_version >= version).map(|&(_, start, end, new_end, _)| (start, end, new_end)))
+    }
 }
 
 impl OpenEditor {
@@ -1729,11 +1735,15 @@ impl EditorGroup {
         }
     }
 
+    /// Every code editor of every group: `code_editors` and the other groups' tabs. `active` can return any of
+    /// them, so one left out keeps a cursor past the end of a line another editor of its model shortened.
     fn synced_editors_mut(&mut self) -> impl Iterator<Item = &mut OpenEditor> {
         let others = self.other_groups.iter_mut().flat_map(|group| &mut group.editors);
         let diff_editors = self.diffs.values_mut().flat_map(|diff| [diff.original_editor.as_mut(), diff.modified_editor.as_mut()]).flatten();
         let file_editors = self.multi_diffs.values_mut().flat_map(MultiDiffInput::editors_mut);
-        self.editors.iter_mut().chain(others).chain(diff_editors).chain(file_editors)
+        let input_editors = self.merges.values_mut().flat_map(|merge| &mut merge.input_editors).flatten();
+        let peek_editors = self.peek_editors.iter_mut().map(|peek| &mut peek.editor);
+        self.editors.iter_mut().chain(&mut self.models).chain(others).chain(diff_editors).chain(file_editors).chain(input_editors).chain(peek_editors)
     }
 
     /// Shows the model at `index` of `models` in a new editor.
