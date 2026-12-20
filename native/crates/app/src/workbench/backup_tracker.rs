@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::channel::oneshot;
@@ -48,6 +49,7 @@ pub struct BackupTracker {
 }
 
 struct TextBackup {
+    cancelled: Option<Arc<Mutex<bool>>>,
     home: PathBuf,
     resource: Uri,
     content: String,
@@ -58,15 +60,23 @@ struct TextBackup {
 
 struct TextBackupWrite {
     model: Weak<RefCell<TextModel>>,
-    discard: bool,
+    cancellation: Option<Arc<Mutex<bool>>>,
     operation: BackupOperation,
+}
+
+impl TextBackupWrite {
+    fn cancel(&mut self) {
+        if let Some(cancelled) = self.cancellation.take() {
+            *cancelled.lock().unwrap() = true;
+        }
+    }
 }
 
 impl TextBackup {
     fn write(&self, path: &Path) -> bool {
         let meta = if self.resource.scheme == "file" { file_meta(path, self.orphaned, self.resolved_stat) } else { None };
-        match backups::write(&self.home, &self.resource, "", meta.as_ref(), self.content.as_bytes()) {
-            Ok(()) => true,
+        match backups::write_cancellable(&self.home, &self.resource, "", meta.as_ref(), self.content.as_bytes(), self.cancelled.as_deref()) {
+            Ok(written) => written,
             Err(error) => {
                 eprintln!("[backup tracker] backing up {}: {error}", path.display());
                 false
@@ -257,7 +267,7 @@ impl Workbench {
             dirty.push(((document.scheme.clone(), document.path.clone()), model.alternative_version_id()));
         }
         let tracker = &mut self.lifecycle.backups;
-        let writing = tracker.writing.iter().filter_map(|(key, write)| (!write.discard && !tracker.backed_up.contains_key(key)).then_some(key));
+        let writing = tracker.writing.iter().filter_map(|(key, write)| (write.cancellation.is_some() && !tracker.backed_up.contains_key(key)).then_some(key));
         let gone: Vec<_> = tracker.backed_up.keys().chain(tracker.pending.keys()).chain(writing).filter(|key| !dirty.iter().any(|(dirty, _)| dirty == *key)).cloned().collect();
         for key in gone {
             self.discard_backup(&key);
@@ -368,6 +378,7 @@ impl Workbench {
     fn text_backup_snapshot(&self, key: &TextKey, model: &OpenEditor, home: &Path) -> TextBackup {
         let document = model.document();
         TextBackup {
+            cancelled: None,
             home: home.to_owned(),
             resource: model_uri(model),
             content: document.lines.join(document.eol),
@@ -382,9 +393,10 @@ impl Workbench {
         let (_, running) = self.lifecycle.backups.pending.remove(key)?;
         let home = self.lifecycle.backups.home.as_deref()?;
         let model = self.editors.model(&key.0, &key.1).filter(|model| model.is_dirty())?;
-        let snapshot = self.text_backup_snapshot(key, model, home);
+        let mut snapshot = self.text_backup_snapshot(key, model, home);
+        snapshot.cancelled = Some(Arc::default());
         let (done, operation) = oneshot::channel();
-        let write = TextBackupWrite { model: Rc::downgrade(&model.model), discard: false, operation: operation.shared() };
+        let write = TextBackupWrite { model: Rc::downgrade(&model.model), cancellation: snapshot.cancelled.clone(), operation: operation.shared() };
         running.detach();
         let tracker = &mut self.lifecycle.backups;
         tracker.writing.insert(key.clone(), write);
@@ -397,12 +409,13 @@ impl Workbench {
             let same_model = write.model.upgrade().is_some_and(|snapshot| Rc::ptr_eq(&snapshot, &model.model));
             (same_model, model.alternative_version_id())
         });
-        if write.discard || current.is_none_or(|(same_model, _)| !same_model) {
+        let cancelled = write.cancellation.is_none();
+        if !cancelled && current.is_none_or(|(same_model, _)| !same_model) {
             self.discard_backup(&key);
-        } else if written {
+        } else if !cancelled && written {
             self.lifecycle.backups.backed_up.insert(key, version);
         }
-        if current.is_some_and(|current| write.discard || current != (true, version)) {
+        if current.is_some_and(|current| cancelled || current != (true, version)) {
             cx.notify();
         }
     }
@@ -412,8 +425,7 @@ impl Workbench {
         tracker.pending.remove(key);
         tracker.backed_up.remove(key);
         if let Some(write) = tracker.writing.get_mut(key) {
-            write.discard = true;
-            return;
+            write.cancel();
         }
         if let (Some(home), Ok(resource)) = (&tracker.home, Uri::new(&key.0, "", &key.1.to_string_lossy(), "", "")) {
             backups::discard(home, &resource, "");
@@ -500,6 +512,9 @@ impl Workbench {
         let tracker = &mut self.lifecycle.backups;
         tracker.pending.clear();
         tracker.backed_up.clear();
+        for write in tracker.writing.values_mut() {
+            write.cancel();
+        }
         tracker.custom = DocumentBackups::default();
         tracker.notebooks = DocumentBackups::default();
         if let Some(home) = &tracker.home {
